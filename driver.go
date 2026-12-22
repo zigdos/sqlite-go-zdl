@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -153,6 +154,7 @@ func (d *Driver) Open(dsn string) (driver.Conn, error) {
 	}
 	c.db = db
 	call(lib.busyTimeout, db, uintptr(c.busy.Milliseconds()))
+	c.writer = writerToken(path, uri)
 	for _, p := range pragmas {
 		if _, err := c.ExecContext(context.Background(), "PRAGMA "+p, nil); err != nil {
 			c.Close()
@@ -166,10 +168,80 @@ func (d *Driver) Open(dsn string) (driver.Conn, error) {
 // parallel; mu keeps the calls on one connection in turn, so that an error
 // message is that of the call that failed.
 type conn struct {
-	mu     sync.Mutex
-	db     uintptr
-	busy   time.Duration // how long SQLite waits for a locked database
-	txlock string
+	mu      sync.Mutex
+	db      uintptr
+	busy    time.Duration // how long SQLite waits for a locked database
+	txlock  string
+	writer  chan struct{} // the database file's writer token (nil: in memory)
+	writing bool          // the token is held
+}
+
+// writers holds a token for each database file. SQLite lets a waiting writer
+// retry only now and then, so the writer that just finished usually gets the
+// lock again first; writers of one program take the token instead, in turn.
+var writers struct {
+	sync.Mutex
+	tokens map[string]chan struct{}
+}
+
+// writerToken returns the writer token of the database file at path, or nil
+// for an in-memory database.
+func writerToken(path string, uri url.Values) chan struct{} {
+	path = strings.TrimPrefix(path, "file:")
+	if path == "" || path == ":memory:" || uri.Get("mode") == "memory" {
+		return nil
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	path = strings.ToUpper(path)
+	writers.Lock()
+	defer writers.Unlock()
+	if writers.tokens == nil {
+		writers.tokens = map[string]chan struct{}{}
+	}
+	t := writers.tokens[path]
+	if t == nil {
+		t = make(chan struct{}, 1)
+		writers.tokens[path] = t
+	}
+	return t
+}
+
+// beginWrite takes the writer token before statement s runs, if s can write
+// or begins a transaction that writes at once (BEGIN IMMEDIATE, EXCLUSIVE).
+// It waits up to c.busy, as SQLite waits for a locked database.
+// It must be called with c.mu held.
+func (c *conn) beginWrite(ctx context.Context, s uintptr) error {
+	if c.writer == nil || c.writing {
+		return nil
+	}
+	if call(lib.stmtReadonly, s) != 0 {
+		f := strings.Fields(strings.ToUpper(goString(call(lib.sql, s))))
+		if len(f) < 2 || f[0] != "BEGIN" || (f[1] != "IMMEDIATE" && f[1] != "EXCLUSIVE") {
+			return nil
+		}
+	}
+	t := time.NewTimer(c.busy)
+	defer t.Stop()
+	select {
+	case c.writer <- struct{}{}:
+		c.writing = true
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return &Error{Code: 5, ExtendedCode: 5, Msg: "database is locked"}
+	}
+}
+
+// endWrite gives the writer token back once no transaction is left open.
+// It must be called with c.mu held.
+func (c *conn) endWrite() {
+	if c.writing && (c.db == 0 || call(lib.getAutocommit, c.db) != 0) {
+		<-c.writer
+		c.writing = false
+	}
 }
 
 // step steps statement s. SQLite itself waits while the database is locked,
@@ -226,6 +298,7 @@ func (c *conn) Close() error {
 	}
 	rc := int32Of(call(lib.close, c.db))
 	c.db = 0
+	c.endWrite()
 	if rc != codeOK {
 		return errorOf(0, rc)
 	}
@@ -273,9 +346,13 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		err = bind(s, args[used:used+n])
 		used += n
 		if err == nil {
+			err = c.beginWrite(ctx, s)
+		}
+		if err == nil {
 			res, err = c.run(ctx, s)
 		}
 		call(lib.finalize, s)
+		c.endWrite()
 		if err != nil {
 			return nil, err
 		}
@@ -312,7 +389,10 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		err = errors.New("sqlitezdl: no statement in the query")
 	}
 	if err == nil {
-		if err = bind(s, args); err != nil {
+		if err = bind(s, args); err == nil {
+			err = c.beginWrite(ctx, s)
+		}
+		if err != nil {
 			call(lib.finalize, s)
 		}
 	}
@@ -374,8 +454,12 @@ func (st *stmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driv
 	if err := bind(st.s, args); err != nil {
 		return nil, err
 	}
+	if err := st.c.beginWrite(ctx, st.s); err != nil {
+		return nil, err
+	}
 	res, err := st.c.run(ctx, st.s)
 	call(lib.reset, st.s)
+	st.c.endWrite()
 	if err != nil {
 		return nil, err
 	}
@@ -388,6 +472,9 @@ func (st *stmt) QueryContext(ctx context.Context, args []driver.NamedValue) (dri
 	call(lib.reset, st.s)
 	call(lib.clearBindings, st.s)
 	if err := bind(st.s, args); err != nil {
+		return nil, err
+	}
+	if err := st.c.beginWrite(ctx, st.s); err != nil {
 		return nil, err
 	}
 	return newRows(ctx, st.c, st.s, false), nil
@@ -509,6 +596,7 @@ func (r *rows) Close() error {
 		call(lib.reset, r.s)
 	}
 	r.s = 0
+	r.c.endWrite()
 	return nil
 }
 

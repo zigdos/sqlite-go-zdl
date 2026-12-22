@@ -21,7 +21,8 @@ var lib struct {
 	columnCount, columnName, columnDecltype, columnType  uintptr
 	columnInt64, columnDouble, columnText, columnBlob    uintptr
 	columnBytes, changes, lastInsertRowid, getAutocommit uintptr
-	libversion, busyTimeout, threadsafe                  uintptr
+	libversion, busyTimeout, threadsafe, stmtReadonly    uintptr
+	sql                                                  uintptr
 }
 
 func load() error {
@@ -66,6 +67,8 @@ func load() error {
 			{"sqlite3_libversion", &lib.libversion},
 			{"sqlite3_busy_timeout", &lib.busyTimeout},
 			{"sqlite3_threadsafe", &lib.threadsafe},
+			{"sqlite3_stmt_readonly", &lib.stmtReadonly},
+			{"sqlite3_sql", &lib.sql},
 		} {
 			p, err := syscall.GetProcAddress(h, f.name)
 			if err != nil {

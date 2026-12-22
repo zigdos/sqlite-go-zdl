@@ -15,7 +15,8 @@ On other operating systems the package is empty. It is intended to be imported o
 * times stored in the text format of mattn/go-sqlite3: DATE, DATETIME, and TIMESTAMP columns are read as time.Time, BOOLEAN columns as bool;
 * transactions, prepared statements, named parameters (:name, @name, $name), and several statements in one Exec;
 * SQLite errors as *sqlitezdl.Error with the result code and extended result code;
-* connections in parallel: SQLITE.ZDL is thread-safe, and a locked database is waited for by SQLite itself, up to _busy_timeout (5 seconds by default).
+* connections in parallel: SQLITE.ZDL is thread-safe, and a locked database is waited for by SQLite itself, up to _busy_timeout (5 seconds by default);
+* writers of one program in turn: a connection that writes takes the database file's turn until its transaction ends, so no writer waits on SQLite's retries while others go first.
 
 ### Limits:
 * no callbacks from SQLite into Go: SQL functions, collations, and hooks cannot be written in Go;
